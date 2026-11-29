@@ -1,15 +1,25 @@
-"""局部逻辑备份核心。
+"""局部逻辑备份核心（支持按表版本的差量导出）。
 
 一致性方案（PostgreSQL 快照隔离）
 --------------------------------
 1. 用一个独立的“快照持有连接”开启 REPEATABLE READ 事务并执行
    pg_export_snapshot()，得到全库一致快照 ID，并保持该事务打开；
-2. 每张表用独立工作连接并行导出，工作连接也开启 REPEATABLE READ，
+2. 版本核对（table_versions）与批次存在性检查都在【快照持有事务】内完成，
+   因此“核对所用版本”与“COPY 所导数据”严格来自同一个快照，快照建立后提交的
+   写入既改不了读到的版本，也进不了备份；
+3. 每张需要导出的表用独立工作连接并行导出，工作连接也开启 REPEATABLE READ，
    并以 SET TRANSACTION SNAPSHOT '<id>' 绑定到同一个快照；
-3. 因此导出期间产线照常写入，两张表看到的都是导出开始时刻的同一版本；
-4. 某张表失败后只重试该表：新连接重新绑定同一个快照（持有事务始终未提交），
+4. 版本与客户端附上的旧版本相同的表直接跳过：不发起 COPY、也不做行数扫描；
+5. 某张表失败后只重试该表：新连接重新绑定同一个快照（持有事务始终未提交），
    数据版本不变，仍读原快照；
-5. 两张表都成功才打包 ZIP；任一表重试后仍失败，直接报错，不返回残缺备份。
+6. 需要导出的表全部成功才打包 ZIP；任一表重试后仍失败，直接报错，不返回残缺备份。
+
+完整 / 差量
+-----------
+* 请求未附 known_versions：完整模式，两张表都导出，ZIP 含两份 CSV；
+* 附上旧版本：差量模式，ZIP 只放版本有变的表（同名 CSV，可替换旧文件）；
+  版本变化但表已删空时，仍导出只有表头的 CSV；两表都未变时返回空 ZIP，
+  并在响应中列出可沿用的旧文件。
 """
 from __future__ import annotations
 
@@ -17,7 +27,7 @@ import io
 import logging
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 import psycopg
@@ -25,6 +35,7 @@ from psycopg import sql
 from psycopg_pool import ConnectionPool
 
 from app.schemas import BackupRequest, TableName
+from app.versioning import VERSIONED_TABLES, read_table_versions
 
 logger = logging.getLogger("backup_api")
 
@@ -58,13 +69,38 @@ class ExportError(RuntimeError):
         )
 
 
+class BatchNotFoundError(LookupError):
+    """完整模式下批次在两张表中都没有任何数据。"""
+
+    def __init__(self, batch_no: str):
+        self.batch_no = batch_no
+        super().__init__(f"批次 {batch_no} 不存在或无数据")
+
+
 @dataclass
 class TableResult:
     table: TableName
-    csv_buffer: io.BytesIO
-    rows: int
-    attempts: int
+    csv_buffer: io.BytesIO | None  # 版本命中被跳过时为 None
+    rows: int | None
+    attempts: int | None
     csv_name: str
+    exported: bool
+    version: int
+    previous_version: int | None
+
+    @property
+    def skipped(self) -> bool:
+        return not self.exported
+
+
+@dataclass
+class ExportOutcome:
+    zip_buffer: io.BytesIO
+    snapshot_id: str
+    results: list[TableResult]
+    versions: dict[str, int]
+    export_mode: str
+    reused_files: list[str] = field(default_factory=list)
 
 
 def _export_once(
@@ -76,6 +112,7 @@ def _export_once(
 ) -> tuple[io.BytesIO, int]:
     """在独立连接上绑定指定快照，导出单张表的一个批次，返回 (CSV 字节流, 行数)。
 
+    表已删空时 COPY 只输出表头，返回行数 0 —— 差量场景下用它替换旧文件。
     inject_fault=True 时在本事务置位 GUC，让数据库函数在第 4 行中断 COPY。
     """
     spec = TABLE_SPECS[table]
@@ -86,7 +123,7 @@ def _export_once(
         # 工作事务：可重复读 + 绑定共享快照，保证与其他表读同一版本
         conn.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
         conn.execute(
-            sql.SQL("SET TRANSACTION SNAPSHOT TO {}").format(
+            sql.SQL("SET TRANSACTION SNAPSHOT {}").format(
                 sql.Literal(snapshot_id)
             )
         )
@@ -148,6 +185,8 @@ def _export_with_retry(
     snapshot_id: str,
     table: TableName,
     req: BackupRequest,
+    version: int,
+    previous_version: int | None,
 ) -> TableResult:
     """单表导出，失败时只重试该表一次，重试仍绑定原快照。
 
@@ -173,6 +212,9 @@ def _export_with_retry(
                 rows=row_count,
                 attempts=attempt,
                 csv_name=TABLE_SPECS[table]["csv"],  # type: ignore[arg-type]
+                exported=True,
+                version=version,
+                previous_version=previous_version,
             )
         except psycopg.Error as exc:
             last_error = exc
@@ -184,36 +226,107 @@ def _export_with_retry(
     raise ExportError([table], MAX_ATTEMPTS, str(last_error).strip())
 
 
-def export_batch(pool: ConnectionPool, req: BackupRequest) -> tuple[io.BytesIO, str, list[TableResult]]:
-    """并行导出一个批次的两张表，返回 (ZIP 字节流, 快照 ID, 各表结果)。
+def export_batch(pool: ConnectionPool, req: BackupRequest) -> ExportOutcome:
+    """导出一个批次，返回 ZIP、快照 ID、各表结果与当前版本。
 
-    两张表全部成功才会生成 ZIP；任一表重试后仍失败则抛出 ExportError，
-    调用方不会拿到任何残缺备份。
+    流程（全部版本判断与导出共用同一个快照）：
+      1. 快照持有事务 BEGIN REPEATABLE READ + pg_export_snapshot()；
+      2. 在持有事务内读取两表当前版本；
+      3. 完整模式（未附版本）：在同一快照内做行数检查，两表皆空 → 404；
+      4. 差量模式：版本与旧值相同的表跳过（不 COPY、不 count），其余并行导出；
+      5. 失败表仅在原快照重试一次；仍失败则抛 ExportError，不打包任何文件；
+      6. 完整模式 ZIP 含两份 CSV；差量模式 ZIP 只含变化表的同名 CSV。
+
+    持有连接用 getconn/putconn 显式管理：不能用 ``with pool.connection()``，
+    因为其退出时的 ``with conn`` 会在成功路径上 COMMIT，提前释放导出快照；
+    这里在全部工作连接（含重试）结束后才显式 COMMIT，任何异常路径都 ROLLBACK。
     """
-    # 快照持有连接：整个导出期间保持事务打开，供工作连接（含重试）绑定
-    with pool.connection() as holder:
+    known = req.known_version_map()
+    export_mode = "delta" if known is not None else "full"
+
+    # 快照持有连接：getconn 取出后手动掌控事务，整个导出期间保持快照打开
+    holder = pool.getconn()
+    try:
         holder.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
         snapshot_id = holder.execute("SELECT pg_export_snapshot()").fetchone()[0]
-        logger.info("导出开始 batch=%s snapshot=%s", req.batch_no, snapshot_id)
+        logger.info(
+            "导出开始 batch=%s mode=%s snapshot=%s",
+            req.batch_no, export_mode, snapshot_id,
+        )
 
-        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="export") as pool_exec:
-            futures = {
-                table: pool_exec.submit(
-                    _export_with_retry, pool, snapshot_id, table, req
+        # 版本核对与导出读同一个快照
+        current_versions = read_table_versions(holder, req.batch_no)
+
+        if export_mode == "full":
+            # 与历史行为一致：未附版本时，批次在两表都为空返回 404。
+            # 检查在快照持有事务内执行，与后续导出看到的行数完全一致。
+            with holder.cursor() as cur:
+                cur.execute(
+                    "SELECT count(*) FROM work_orders WHERE batch_no = %s",
+                    (req.batch_no,),
                 )
-                for table in TABLE_SPECS
-            }
+                wo_count = cur.fetchone()[0]
+                cur.execute(
+                    "SELECT count(*) FROM inspection_records WHERE batch_no = %s",
+                    (req.batch_no,),
+                )
+                ir_count = cur.fetchone()[0]
+            if wo_count == 0 and ir_count == 0:
+                holder.execute("ROLLBACK")
+                raise BatchNotFoundError(req.batch_no)
 
-            results: list[TableResult] = []
-            failures: list[ExportError] = []
-            for table, future in futures.items():
-                try:
-                    results.append(future.result())
-                except ExportError as exc:
-                    failures.append(exc)
+        # 决定每张表：版本命中（严格相等）则跳过，否则需要导出
+        skipped: list[TableName] = []
+        to_export: list[TableName] = []
+        for table in TABLE_SPECS:
+            previous = known.get(table) if known is not None else None
+            if previous is not None and previous == current_versions[table]:
+                skipped.append(table)  # type: ignore[arg-type]
+            else:
+                to_export.append(table)  # type: ignore[arg-type]
+
+        results: list[TableResult] = []
+        for table in skipped:
+            logger.info(
+                "表 %s 版本命中 v=%s，跳过 COPY 与行数扫描 batch=%s",
+                table, current_versions[table], req.batch_no,
+            )
+            results.append(
+                TableResult(
+                    table=table,
+                    csv_buffer=None,
+                    rows=None,
+                    attempts=None,
+                    csv_name=TABLE_SPECS[table]["csv"],  # type: ignore[arg-type]
+                    exported=False,
+                    version=current_versions[table],
+                    previous_version=known.get(table) if known is not None else None,
+                )
+            )
+
+        failures: list[ExportError] = []
+        if to_export:
+            # 需要导出的表仍并行读（单表时线程池只跑一个任务）
+            with ThreadPoolExecutor(
+                max_workers=len(to_export), thread_name_prefix="export"
+            ) as pool_exec:
+                futures = {
+                    table: pool_exec.submit(
+                        _export_with_retry,
+                        pool, snapshot_id, table, req,
+                        current_versions[table],
+                        known.get(table) if known is not None else None,
+                    )
+                    for table in to_export
+                }
+                for table, future in futures.items():
+                    try:
+                        results.append(future.result())
+                    except ExportError as exc:
+                        failures.append(exc)
 
         if failures:
-            # 事务随 with 退出回滚，快照释放；不打包、不返回任何文件
+            # 显式回滚持有事务、释放快照；不打包、不返回任何文件
             failed_tables: list[str] = []
             for failure in failures:
                 failed_tables.extend(failure.tables)
@@ -228,31 +341,39 @@ def export_batch(pool: ConnectionPool, req: BackupRequest) -> tuple[io.BytesIO, 
             )
 
         # 顺序固定：父表在前、子表在后，即 ZIP 内的导入顺序
-        results.sort(key=lambda r: list(TABLE_SPECS).index(r.table))
+        results.sort(key=lambda r: list(VERSIONED_TABLES).index(r.table))
 
+        # 完整模式放两份 CSV；差量模式只放版本有变、本次实际导出的 CSV
         zip_buf = io.BytesIO()
         with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
             for result in results:
-                zf.writestr(result.csv_name, result.csv_buffer.getvalue())
+                if result.exported and result.csv_buffer is not None:
+                    zf.writestr(result.csv_name, result.csv_buffer.getvalue())
         zip_buf.seek(0)
 
-    return zip_buf, snapshot_id, results
+        reused_files = [r.csv_name for r in results if r.skipped]
 
+        # 所有工作连接（含重试）都已绑定并用完快照，此刻才允许快照释放
+        holder.execute("COMMIT")
+    except BaseException:
+        # 任何异常（含 BatchNotFound/ExportError/打包错误）都回滚持有事务，
+        # 避免把仍带打开事务的连接还给连接池。
+        try:
+            holder.execute("ROLLBACK")
+        except psycopg.Error:
+            pass
+        raise
+    finally:
+        pool.putconn(holder)
 
-def count_batch_rows(pool: ConnectionPool, batch_no: str) -> dict[str, int]:
-    with pool.connection() as conn:
-        with conn.cursor() as cur:
-            cur.execute(
-                "SELECT count(*) FROM work_orders WHERE batch_no = %s",
-                (batch_no,),
-            )
-            wo = cur.fetchone()[0]
-            cur.execute(
-                "SELECT count(*) FROM inspection_records WHERE batch_no = %s",
-                (batch_no,),
-            )
-            ir = cur.fetchone()[0]
-    return {"work_orders": wo, "inspection_records": ir}
+    return ExportOutcome(
+        zip_buffer=zip_buf,
+        snapshot_id=snapshot_id,
+        results=results,
+        versions=dict(current_versions),
+        export_mode=export_mode,
+        reused_files=reused_files,
+    )
 
 
 def list_batches(pool: ConnectionPool) -> list[dict[str, object]]:
